@@ -33,13 +33,14 @@
 #BSUB -J fg_pipeline
 #BSUB -n 16
 #BSUB -R "span[hosts=1]"
-#BSUB -R "rusage[mem=500]"
-#BSUB -W 6:00
+#BSUB -R "rusage[mem=16]"
+#BSUB -W 10:00
 #BSUB -o fg_pipeline.%J.log
 ##BSUB -q your_queue_name           # uncomment and set if your site requires a queue
 #
 # span[hosts=1]: the stage-1 scripts use worker processes, which cannot cross nodes.
-# rusage[mem=500]: per slot or per job, MB or GB, is a site setting (see stage1/fg.lsf).
+# rusage[mem=16]: GB per job on CCC (the 10-model run peaked at 4 GB). -W 10:00 leaves room for
+# TIME_LIMIT per cluster count tried.
 
 set -euo pipefail
 
@@ -49,11 +50,15 @@ JSONL_DIR=/dccstor/amd/datasets/pubchem
 WORK=/dccstor/amd/brandi/scratch               # the processed_Compound_*.jsonl files
 GLOB='processed_Compound_*.jsonl'
 TARGET=500000                            # molecules to sample (salts excluded)
-MAX_COMPONENTS_TRY="12 16 24 32 48"      # cluster counts to try, smallest first
+MAX_COMPONENTS_TRY="48 64 96"            # cluster counts to try, smallest first (10 models:
+                                         #  12-32 are too coarse; smaller clusters let each
+                                         #  model own close to MIN_EXCLUSIVE, as they must)
                                          # (more models need more clusters: each must have
                                          #  MIN_EXCLUSIVE molecules of its own; see README)
 PRUNE_THRESHOLD=0.001                    # drop clusters with mixing weight <= this
 TOLERANCE=0.02                           # allowed |coverage - target| per model
+TIME_LIMIT=3600                          # stage-5 solver seconds per cluster count (10 min
+                                         #  was too short for 10 models at 48 clusters)
 MIN_EXCLUSIVE=0.03                       # share of molecules each model must have alone
                                          # (3%: 10 models x 3% = 30% private, 70% shareable;
                                          #  every target_coverage must be >= this, and none can
@@ -119,7 +124,7 @@ for K in $MAX_COMPONENTS_TRY; do
     stage "5: model assignment (at most $K clusters)"
     set +e
     python "$PIPELINE/assign_clusters_to_models.py" --tolerance "$TOLERANCE" \
-           --min-exclusive "$MIN_EXCLUSIVE"
+           --min-exclusive "$MIN_EXCLUSIVE" --time-limit "$TIME_LIMIT"
     rc=$?
     set -e
     if [ "$rc" -eq 0 ]; then
