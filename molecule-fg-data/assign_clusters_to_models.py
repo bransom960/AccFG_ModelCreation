@@ -473,13 +473,21 @@ def main(argv=None) -> int:
                                               time_limit=args.time_limit,
                                               min_exclusive=min_exclusive)
     except NoAssignment as err:
-        if not err.infeasible:
+        # No assignment found within the time limit is treated like a proven "none exists":
+        # with few clusters and an exclusive share for every model the problem is (nearly)
+        # infeasible, which the solver often cannot prove in time; more clusters make it easy.
+        timed_out = 'time limit' in str(err).lower()
+        if not err.infeasible and not timed_out:
             print(f'ERROR: {err}', file=sys.stderr)
             return 1
+        if timed_out:
+            print(f'WARNING: {err} -- treating this as "too few clusters"', file=sys.stderr)
         for stale in (MODEL_ASSIGNMENTS, MODEL_REPORT, PATTERN_MODEL_MAP, MODEL_MOLECULE_COUNTS):
             if stale.exists():
                 stale.unlink()  # from an earlier run; would not match these clusters
-        message = (f'No whole-cluster assignment gives every model its exclusive share '
+        found = ('The solver found, within --time-limit, no whole-cluster assignment that' if timed_out
+                 else 'No whole-cluster assignment')
+        message = (f'{found} gives every model its exclusive share '
                    f'({", ".join(f"{100 * e:.1f}%" for e in min_exclusive)}) with these '
                    f'{len(cluster_summary)} clusters.\n\n'
                    f'Re-run build_pattern_clusters.py with a larger --max-components, then '
