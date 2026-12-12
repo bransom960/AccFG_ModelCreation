@@ -12,8 +12,10 @@ Rules:
   * every model keeps at least --min-exclusive (default 0.01 = 1%) of the clustered molecules
     that no other model covers; a `min_exclusive` column in model_specs.csv sets it per model.
 
-Subject to these rules the sum over models of |coverage - target| is minimised exactly, as a
-small integer program (scipy.optimize.milp, i.e. HiGHS). Overlapping memberships are handled
+Subject to these rules the sum over models of |coverage - target| is minimised by a local
+search (simulated annealing, --solver local, the default), or exactly as an integer program
+(--solver milp: scipy.optimize.milp, i.e. HiGHS; with 10 models and exclusive shares it often
+finds no good assignment within hours, while the local search needs seconds). Overlapping memberships are handled
 by grouping patterns into "atoms" that share one membership set; an atom is covered by a
 model if any of its clusters is.
 
@@ -185,6 +187,124 @@ def solve_assignment(atom_sets: list, atom_counts: np.ndarray, n_clusters: int,
     return res.x[:nx].reshape(M, K) > 0.5, res.status == 0, res.message
 
 
+def solve_local(atom_sets: list, atom_counts: np.ndarray, n_clusters: int, targets: np.ndarray,
+                time_limit: float = 600.0, min_exclusive: np.ndarray | None = None,
+                tolerance: float = 0.02, seed: int = 0):
+    """Return (assign (n_models, n_clusters) bool, good_enough, message), like solve_assignment.
+
+    Simulated annealing over the same rules: every cluster in >= 1 model, whole clusters only.
+    It minimises sum(|coverage - target|) + PENALTY * sum(exclusive shortfall) + TIE_BREAK *
+    assignments, by moves that give a cluster to a model, take it away, or move it from one
+    model to another. Each move only recomputes the atoms of that cluster, so it makes
+    hundreds of thousands of moves a minute. It restarts from fresh starting points until the
+    time limit, and stops early once every model is within a quarter of the tolerance and has
+    its exclusive share. Not proven optimal, but far better than the integer program within
+    the same time on 10 models with exclusive shares, where HiGHS often finds no good
+    assignment at all.
+    """
+    import time as _time
+    rng = np.random.default_rng(seed)
+    M, K, A = len(targets), n_clusters, len(atom_sets)
+    share = np.asarray(atom_counts, float) / float(np.sum(atom_counts))
+    emin = np.zeros(M) if min_exclusive is None else np.asarray(min_exclusive, float)
+    targets = np.asarray(targets, float)
+    PENALTY = 10.0
+    atoms_of = [[] for _ in range(K)]
+    for a, atom in enumerate(atom_sets):
+        for c in atom:
+            atoms_of[c].append(a)
+    atoms_of = [np.array(x, dtype=np.int64) for x in atoms_of]
+    inc = np.zeros((A, K), dtype=np.int16)
+    for a, atom in enumerate(atom_sets):
+        inc[a, list(atom)] = 1
+    size = inc.T.astype(float) @ share  # molecules per cluster (overlaps counted in each)
+
+    def objective(cov, excl, n_assigned):
+        return (np.abs(cov - targets).sum() + PENALTY * np.maximum(0.0, emin - excl).sum()
+                + TIE_BREAK * n_assigned)
+
+    def start():
+        # Biggest cluster first, to the model furthest below its target
+        X = np.zeros((M, K), dtype=bool)
+        cov = np.zeros(M)
+        for c in np.argsort(-size):
+            m = int(np.argmax((targets - cov) + rng.normal(0, 0.02, M)))
+            X[m, c] = True
+            cov[m] += size[c]
+        return X
+
+    def evaluate(X):
+        C = X.astype(np.int16) @ inc.T                     # (M, A) clusters of the atom per model
+        Y = C > 0
+        alone = Y.sum(0) == 1
+        cov = Y.astype(float) @ share
+        excl = (Y & alone).astype(float) @ share
+        return C, cov, excl
+
+    deadline = _time.time() + time_limit
+    best = None
+    restarts = 0
+    while _time.time() < deadline:
+        restarts += 1
+        X = start()
+        C, cov, excl = evaluate(X)
+        n_assigned = int(X.sum())
+        f = objective(cov, excl, n_assigned)
+        temp, t_end = 0.02, 1e-6
+        steps = 200000
+        cool = (t_end / temp) ** (1.0 / steps)
+        for step in range(steps):
+            if step % 2000 == 0 and _time.time() > deadline:
+                break
+            c = int(rng.integers(K))
+            kind = rng.random()
+            m = int(rng.integers(M))
+            owners = np.flatnonzero(X[:, c])
+            if kind < 0.4:          # move c from one of its models to another
+                m_from = int(rng.choice(owners))
+                if m == m_from or X[m, c]:
+                    continue
+                changes = [(m_from, -1), (m, +1)]
+            elif X[m, c]:           # take c away from m (if another model keeps it)
+                if len(owners) == 1:
+                    continue
+                changes = [(m, -1)]
+            else:                   # give c to m as well
+                changes = [(m, +1)]
+            S = atoms_of[c]
+            if S.size == 0:
+                continue
+            Cs = C[:, S].copy()
+            before = Cs > 0
+            for mm, d in changes:
+                Cs[mm] += d
+            after = Cs > 0
+            w = share[S]
+            dcov = (after.astype(float) - before) @ w
+            ex_b = (before & (before.sum(0) == 1)).astype(float) @ w
+            ex_a = (after & (after.sum(0) == 1)).astype(float) @ w
+            ncov, nexcl = cov + dcov, excl + ex_a - ex_b
+            n_new = n_assigned + sum(d for _, d in changes)
+            g = objective(ncov, nexcl, n_new)
+            if g <= f or rng.random() < np.exp((f - g) / temp):
+                C[:, S] = Cs
+                for mm, d in changes:
+                    X[mm, c] = d > 0
+                cov, excl, n_assigned, f = ncov, nexcl, n_new, g
+            temp *= cool
+        C, cov, excl = evaluate(X)  # drop rounding drift
+        f = objective(cov, excl, int(X.sum()))
+        if best is None or f < best[0]:
+            best = (f, X.copy(), cov.copy(), excl.copy())
+        if (np.abs(best[2] - targets) <= tolerance / 4).all() and (best[3] >= emin - 1e-12).all():
+            break
+    f, X, cov, excl = best
+    ok = bool((np.abs(cov - targets) <= tolerance + 1e-12).all() and (excl >= emin - 1e-12).all())
+    message = (f'local search, {restarts} start(s): sum of |coverage - target| '
+               f'{np.abs(cov - targets).sum():.4f}, largest gap {np.abs(cov - targets).max():.4f}')
+    return X, ok, message
+
+
 def exclusive_coverage(assign: np.ndarray, atom_sets: list, atom_counts: np.ndarray) -> np.ndarray:
     """Fraction of molecules each model covers and no other model does."""
     total = atom_counts.sum()
@@ -208,7 +328,8 @@ def assign_models(cluster_summary: pd.DataFrame,
                   model_specs: pd.DataFrame,
                   pattern_clusters: pd.DataFrame | None = None,
                   time_limit: float = 600.0,
-                  min_exclusive: np.ndarray | None = None) -> tuple[pd.DataFrame, pd.Series]:
+                  min_exclusive: np.ndarray | None = None,
+                  solver: str = 'local', tolerance: float = 0.02) -> tuple[pd.DataFrame, pd.Series]:
     """Assign whole clusters to models. Returns (assignments, coverage by model_name).
 
     min_exclusive, one fraction per model, is the share of clustered molecules each model must
@@ -234,8 +355,14 @@ def assign_models(cluster_summary: pd.DataFrame,
     atom_sets = [tuple(column[c] for c in atom) for atom in atom_ids]
 
     targets = model_specs['target_coverage'].astype(float).to_numpy()
-    assign, optimal, message = solve_assignment(atom_sets, atom_counts, len(cluster_ids),
-                                                targets, time_limit, min_exclusive)
+    if solver == 'local':
+        assign, ok, message = solve_local(atom_sets, atom_counts, len(cluster_ids), targets,
+                                          time_limit, min_exclusive, tolerance)
+        print(message)
+        optimal = True  # not proven, but the report below says how close it is
+    else:
+        assign, optimal, message = solve_assignment(atom_sets, atom_counts, len(cluster_ids),
+                                                    targets, time_limit, min_exclusive)
     if assign is None:
         raise NoAssignment(f'the solver found no assignment: {message}',
                            infeasible='infeasible' in str(message).lower())
@@ -419,7 +546,12 @@ def main(argv=None) -> int:
                         help='allowed |coverage - target| per model, as a fraction '
                              '(default 0.02 = 2 percentage points)')
     parser.add_argument('--time-limit', type=float, default=600.0,
-                        help='solver time limit in seconds (default 600)')
+                        help='solver time limit in seconds (default 600; the local search stops '
+                             'early once every model is well within the tolerance)')
+    parser.add_argument('--solver', choices=['local', 'milp'], default='local',
+                        help='local: simulated annealing (default; fast, not proven optimal); '
+                             'milp: the exact integer program (HiGHS), practical for few models '
+                             'or no exclusive shares')
     parser.add_argument('--min-exclusive', type=float, default=0.01,
                         help='share of clustered molecules each model must cover alone '
                              '(default 0.01 = 1%%; 0 turns the rule off). A min_exclusive column '
@@ -471,7 +603,8 @@ def main(argv=None) -> int:
     try:
         assignments, achieved = assign_models(cluster_summary, model_specs, pattern_clusters,
                                               time_limit=args.time_limit,
-                                              min_exclusive=min_exclusive)
+                                              min_exclusive=min_exclusive,
+                                              solver=args.solver, tolerance=args.tolerance)
     except NoAssignment as err:
         # No assignment found within the time limit is treated like a proven "none exists":
         # with few clusters and an exclusive share for every model the problem is (nearly)

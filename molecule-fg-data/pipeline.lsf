@@ -50,15 +50,15 @@ JSONL_DIR=/dccstor/amd/datasets/pubchem
 WORK=/dccstor/amd/brandi/scratch               # the processed_Compound_*.jsonl files
 GLOB='processed_Compound_*.jsonl'
 TARGET=500000                            # molecules to sample (salts excluded)
-MAX_COMPONENTS_TRY="48 64 96"            # cluster counts to try, smallest first (10 models:
+MAX_COMPONENTS_TRY="64 96 128"           # cluster counts to try, smallest first (10 models:
                                          #  12-32 are too coarse; smaller clusters let each
                                          #  model own close to MIN_EXCLUSIVE, as they must)
                                          # (more models need more clusters: each must have
                                          #  MIN_EXCLUSIVE molecules of its own; see README)
 PRUNE_THRESHOLD=0.001                    # drop clusters with mixing weight <= this
 TOLERANCE=0.02                           # allowed |coverage - target| per model
-TIME_LIMIT=3600                          # stage-5 solver seconds per cluster count (10 min
-                                         #  was too short for 10 models at 48 clusters)
+TIME_LIMIT=1800                          # stage-5 search seconds per cluster count (it stops
+                                         #  early once every model is well within TOLERANCE)
 MIN_EXCLUSIVE=0.03                       # share of molecules each model must have alone
                                          # (3%: 10 models x 3% = 30% private, 70% shareable;
                                          #  every target_coverage must be >= this, and none can
